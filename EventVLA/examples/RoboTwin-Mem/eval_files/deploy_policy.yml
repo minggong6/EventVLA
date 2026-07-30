@@ -20,6 +20,12 @@ temporal_anchor_deltas: null
 temporal_view_names: ["cam_high", "cam_left_wrist", "cam_right_wrist"]
 keyframe_commit_confidence_threshold: null
 keyframe_cluster_timestep_window: null
+# Capacity maintenance for the long-term keyframe bank.
+# Options: fifo (official behavior), confidence_topk, action_diversity.
+keyframe_retention_policy: fifo
+# Used only by action_diversity. Values are normalized to sum to one.
+keyframe_retention_confidence_weight: 0.35
+keyframe_retention_diversity_weight: 0.65
 first_chunk_random_replan: true
 first_chunk_random_replan_seed: 42
 first_chunk_fixed_replan_step: null

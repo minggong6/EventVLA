@@ -130,10 +130,16 @@ host="${HOST:-$(read_deploy_value host)}"
 port="${PORT:-$(read_deploy_value port)}"
 unnorm_key="${UNNORM_KEY:-$(read_deploy_value unnorm_key)}"
 action_mode="${ACTION_MODE:-$(read_deploy_value action_mode)}"
+keyframe_retention_policy="${KEYFRAME_RETENTION_POLICY:-$(read_deploy_value keyframe_retention_policy)}"
+keyframe_retention_confidence_weight="${KEYFRAME_RETENTION_CONFIDENCE_WEIGHT:-$(read_deploy_value keyframe_retention_confidence_weight)}"
+keyframe_retention_diversity_weight="${KEYFRAME_RETENTION_DIVERSITY_WEIGHT:-$(read_deploy_value keyframe_retention_diversity_weight)}"
 host=${host:-127.0.0.1}
 port=${port:-5800}
 unnorm_key=${unnorm_key:-robotwin_mem}
 action_mode=${action_mode:-abs}
+keyframe_retention_policy=${keyframe_retention_policy:-fifo}
+keyframe_retention_confidence_weight=${keyframe_retention_confidence_weight:-0.35}
+keyframe_retention_diversity_weight=${keyframe_retention_diversity_weight:-0.65}
 
 if [[ -z "${policy_ckpt_path}" ]]; then
   echo "[eval][error] Missing policy_ckpt_path in ${DEPLOY_POLICY_PATH}"
@@ -170,6 +176,7 @@ echo "PYTHONPATH: $PYTHONPATH"
 echo "[eval] client/server checkpoint source=${policy_ckpt_path}"
 echo "[eval] host=${host} port=${port}"
 echo "[eval] python=${EVAL_PYTHON_BIN}"
+echo "[eval] keyframe_retention_policy=${keyframe_retention_policy} confidence_weight=${keyframe_retention_confidence_weight} diversity_weight=${keyframe_retention_diversity_weight}"
 
 PYTHONWARNINGS=ignore::UserWarning \
 "${EVAL_PYTHON_BIN}" script/eval_policy.py --config "$DEPLOY_POLICY_PATH" \
@@ -183,4 +190,7 @@ PYTHONWARNINGS=ignore::UserWarning \
     --port "${port}" \
     --policy_ckpt_path "${policy_ckpt_path}" \
     --unnorm_key "${unnorm_key}" \
-    --action_mode "${action_mode}"
+    --action_mode "${action_mode}" \
+    --keyframe_retention_policy "${keyframe_retention_policy}" \
+    --keyframe_retention_confidence_weight "${keyframe_retention_confidence_weight}" \
+    --keyframe_retention_diversity_weight "${keyframe_retention_diversity_weight}"

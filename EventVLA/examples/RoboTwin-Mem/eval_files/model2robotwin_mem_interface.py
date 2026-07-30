@@ -22,6 +22,11 @@ from eventvla.model.memory_ablation import (
     KEYFRAME_IMAGE_MEMORY_MODES,
     validate_temporal_image_profile,
 )
+from eventvla.model.memory_retention import (
+    build_action_signature,
+    retain_keyframes,
+    validate_retention_policy,
+)
 from eventvla.model.tools import read_mode_config
 
 try:
@@ -59,6 +64,9 @@ class ModelClient:
         temporal_view_names: Optional[Sequence[str]] = None,
         keyframe_commit_confidence_threshold: Optional[float] = None,
         keyframe_cluster_timestep_window: Optional[int] = None,
+        keyframe_retention_policy: str = "fifo",
+        keyframe_retention_confidence_weight: float = 0.35,
+        keyframe_retention_diversity_weight: float = 0.65,
     ) -> None:
 
         self.client = WebsocketClientPolicy(host, port)
@@ -96,6 +104,21 @@ class ModelClient:
             raise ValueError("EventVLA eval only supports pure_image_keyframe_memory raw image memory.")
         self.supports_runtime_memory_commits = True
         self.max_keyframe_images = int(self.qwen_memory_injection_config.get("max_keyframe_images", 4))
+        self.keyframe_retention_policy = validate_retention_policy(keyframe_retention_policy)
+        self.keyframe_retention_confidence_weight = float(keyframe_retention_confidence_weight)
+        self.keyframe_retention_diversity_weight = float(keyframe_retention_diversity_weight)
+        if (
+            self.keyframe_retention_confidence_weight < 0.0
+            or self.keyframe_retention_diversity_weight < 0.0
+            or (
+                self.keyframe_retention_confidence_weight
+                + self.keyframe_retention_diversity_weight
+            )
+            <= 0.0
+        ):
+            raise ValueError(
+                "Keyframe retention weights must be non-negative and have a positive sum."
+            )
         self.keyframe_image_position = str(
             self.qwen_memory_injection_config.get(
                 "keyframe_image_position",
@@ -218,6 +241,7 @@ class ModelClient:
             f"keyframe_image_mode: {self.memory_injection_mode}, "
             f"uses_keyframe_images: {self.uses_keyframe_image_inputs}, "
             f"supports_runtime_memory_commits: {self.supports_runtime_memory_commits}, "
+            f"keyframe_retention_policy: {self.keyframe_retention_policy}, "
             f"model_side_event_filter: {self.model_side_event_filter_enabled}, "
             f"no_replan_eval: True ***"
         )
@@ -227,14 +251,24 @@ class ModelClient:
         self.progress_output_dir.mkdir(parents=True, exist_ok=True)
         self.keyframe_output_dir = Path(__file__).resolve().parent / "keyframe" / f"{ckpt_name}_{run_tag}"
         self.keyframe_output_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_retention_output_dir = (
+            Path(__file__).resolve().parent
+            / "memory_retention"
+            / f"{ckpt_name}_{run_tag}_{self.keyframe_retention_policy}"
+        )
+        self.memory_retention_output_dir.mkdir(parents=True, exist_ok=True)
         self.current_episode_keyframe_dir: Optional[Path] = None
         self.keyframe_episode_index = 0
         self.progress_episode_index = 0
         self.progress_records = []
+        self.memory_retention_episode_index = 0
+        self.memory_retention_records = []
         atexit.register(self._flush_progress_episode)
+        atexit.register(self._flush_memory_retention_episode)
 
     def reset(self, task_description: str) -> None:
         self._flush_progress_episode()
+        self._flush_memory_retention_episode()
         self.task_description = task_description
         self.image_history.clear()
         self.initial_images = None
@@ -537,13 +571,38 @@ class ModelClient:
                 }
             ],
             "confidence": float(confidence),
+            "action_signature": build_action_signature(self.raw_actions),
         }
         if self.keyframe_image_memory and int(self.keyframe_image_memory[-1]["step"]) == int(step):
             self.keyframe_image_memory[-1] = entry
         else:
             self.keyframe_image_memory.append(entry)
-        if self.max_keyframe_images > 0 and len(self.keyframe_image_memory) > int(self.max_keyframe_images):
-            self.keyframe_image_memory = self.keyframe_image_memory[-int(self.max_keyframe_images):]
+        retention_start = time.perf_counter()
+        self.keyframe_image_memory, retention_trace = retain_keyframes(
+            entries=self.keyframe_image_memory,
+            capacity=self.max_keyframe_images,
+            policy=self.keyframe_retention_policy,
+            confidence_weight=self.keyframe_retention_confidence_weight,
+            diversity_weight=self.keyframe_retention_diversity_weight,
+        )
+        retention_trace.update(
+            {
+                "write_step": int(step),
+                "write_confidence": float(confidence),
+                "task_description": self.task_description,
+                "selector_latency_ms": float(
+                    (time.perf_counter() - retention_start) * 1000.0
+                ),
+            }
+        )
+        self.memory_retention_records.append(retention_trace)
+        logging.info(
+            "Keyframe retention policy=%s write_step=%s retained=%s evicted=%s",
+            self.keyframe_retention_policy,
+            int(step),
+            retention_trace["retained_steps"],
+            retention_trace["evicted_steps"],
+        )
 
     def _build_keyframe_memory_images(self, step: int) -> tuple[list[np.ndarray], list[dict], list[int]]:
         if not self._use_keyframe_image_inputs():
@@ -993,6 +1052,29 @@ class ModelClient:
         self.progress_records = []
         self.progress_episode_index += 1
 
+    def _flush_memory_retention_episode(self) -> None:
+        if len(self.memory_retention_records) == 0:
+            return
+
+        task_name = self._sanitize_name(self.task_description)
+        episode_prefix = f"episode_{self.memory_retention_episode_index:04d}_{task_name}"
+        json_path = self.memory_retention_output_dir / f"{episode_prefix}.json"
+        payload = {
+            "episode_index": int(self.memory_retention_episode_index),
+            "task_description": self.task_description,
+            "retention_policy": self.keyframe_retention_policy,
+            "max_keyframe_images": int(self.max_keyframe_images),
+            "confidence_weight": float(self.keyframe_retention_confidence_weight),
+            "diversity_weight": float(self.keyframe_retention_diversity_weight),
+            "records": self.memory_retention_records,
+        }
+        with json_path.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=True, indent=2)
+        logging.info("Saved memory retention trace to %s", json_path)
+
+        self.memory_retention_records = []
+        self.memory_retention_episode_index += 1
+
     def _save_progress_plot(self, png_path: Path, records: Sequence[Dict[str, Any]], task_name: str) -> None:
         width, height = 960, 540
         margin_left, margin_right = 80, 40
@@ -1108,6 +1190,15 @@ def get_model(usr_args):
         temporal_view_names=usr_args.get("temporal_view_names", None),
         keyframe_commit_confidence_threshold=usr_args.get("keyframe_commit_confidence_threshold", None),
         keyframe_cluster_timestep_window=usr_args.get("keyframe_cluster_timestep_window", None),
+        keyframe_retention_policy=usr_args.get("keyframe_retention_policy", "fifo"),
+        keyframe_retention_confidence_weight=usr_args.get(
+            "keyframe_retention_confidence_weight",
+            0.35,
+        ),
+        keyframe_retention_diversity_weight=usr_args.get(
+            "keyframe_retention_diversity_weight",
+            0.65,
+        ),
     )
 
 
